@@ -8,7 +8,11 @@ où elle est encodée à la main. Le numéro de membre est attribué à l'encoda
   GET  /                   la fiche (www/index.html)
   POST /api/verifier       valide la fiche et le code d'accueil, n'envoie rien
   POST /api/paiements      valide la fiche comme /api/verifier, puis crée une
-                           commande Citizen Pay de la cotisation
+                           commande Citizen Pay de la cotisation. Pour un
+                           nouveau code, la page joint la commande précédente :
+                           elle est annulée au mieux, et si elle est déjà
+                           payée, c'est elle qui est renvoyée, sans en créer
+                           une autre
   GET  /api/paiements/<n>  état de cette commande (attente, scanné, en cours,
                            payé, annulé), relayé depuis Citizen Pay
   POST /api/inscriptions   valide la fiche et l'envoie par e-mail, une fois le
@@ -23,8 +27,12 @@ Configuration par variables d'environnement :
   ACCESS_CODE      code d'accueil, donné sur place par un·e bénévole. Vide =
                    pas de code demandé.
   TEST_MODE        "1" : bandeau TEST sur la page et [TEST] dans l'objet
-  CITIZENPAY_PLACE lieu Citizen Pay qui reçoit la cotisation (id ou slug).
-                   Vide = pas de Citizen Pay, virement et accueil seulement.
+  CITIZENPAY_PLACE lieu Citizen Pay qui reçoit la cotisation : son id (uuid).
+  CITIZENPAY_API_KEY       clé d'API Citizen Pay de l'association (cpk_…),
+                   portées orders:read et orders:write. Secrète : envoyée
+                   seulement à CITIZENPAY_API_URL, jamais à la page ni aux
+                   journaux. Sans elle ou sans lieu, pas de Citizen Pay :
+                   virement et accueil seulement.
   CITIZENPAY_API_URL       défaut https://api2.citizenpay.xyz
   FEE_CENTS        cotisation en centimes (défaut 2500), doit valoir FEE de la page
   PORT             défaut 8080
@@ -40,7 +48,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, urlparse
 
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 RESEND_API_URL = os.environ.get("RESEND_API_URL", "https://api.resend.com/emails")
@@ -50,12 +58,17 @@ TEST_MODE = os.environ.get("TEST_MODE", "") == "1"
 ACCESS_CODE = " ".join(os.environ.get("ACCESS_CODE", "").split()).lower()
 PAYMENTS = {"transfer": "virement bancaire, déclaré fait par la personne : à vérifier sur le compte",
             "desk": "par carte au terminal de l'accueil, déclaré par la personne : à vérifier sur le compte"}
-CITIZENPAY_PLACE = os.environ.get("CITIZENPAY_PLACE", "").strip()
+CITIZENPAY_PLACE = os.environ.get("CITIZENPAY_PLACE", "").strip().lower()
+CITIZENPAY_API_KEY = os.environ.get("CITIZENPAY_API_KEY", "").strip()
 CITIZENPAY_API_URL = os.environ.get("CITIZENPAY_API_URL", "").strip().rstrip("/") or "https://api2.citizenpay.xyz"
+# L'API des commandes ne connaît le lieu que par son id (uuid), pas par son nom.
+PLACE_OK = bool(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", CITIZENPAY_PLACE))
+# Citizen Pay n'est proposé qu'avec un lieu et une clé.
+CITIZENPAY = PLACE_OK and bool(CITIZENPAY_API_KEY)
 FEE_CENTS = int(os.environ.get("FEE_CENTS", "") or "2500")
 # États Citizen Pay → états montrés sur la page. Inconnu = attente.
-STATUS = {"pending": "waiting", "checkout": "scanned", "confirming": "confirming", "paid": "paid",
-          "cancelled": "cancelled", "failed": "cancelled"}
+STATUS = {"pending": "waiting", "scanned": "scanned", "confirming": "confirming", "paid": "paid",
+          "cancelled": "cancelled", "failed": "cancelled", "refunded": "cancelled"}
 # Secret du jeton de commande, tiré au démarrage et jamais écrit nulle part.
 # Le jeton prouve que la commande a été créée ici : sans lui, le serveur
 # refuse de relayer l'état d'une commande quelconque. Un redémarrage rend les
@@ -83,6 +96,7 @@ _lock = threading.Lock()
 _hits = {}
 _polls = {}
 _used = set()  # commandes déjà envoyées par e-mail (numéros seulement, en mémoire)
+_reads = {}    # jeton de lecture de chaque commande créée ici : numéro → (jeton, heure), en mémoire
 
 
 def now():
@@ -137,14 +151,15 @@ def clean(data, need_payment):
         return None, "code"
     out["payment"] = data.get("payment")
     if need_payment and out["payment"] not in PAYMENTS and not (
-            out["payment"] == "citizenpay" and CITIZENPAY_PLACE):
+            out["payment"] == "citizenpay" and CITIZENPAY):
         return None, "payment"
     return out, None
 
 
 # ------------------------------------------------------------ Citizen Pay
-# La commande est publique : qui connaît son numéro peut la lire. Elle ne
-# porte donc aucun nom, seulement « Cotisation <année> OpenFab ».
+# API des commandes de Citizen Pay, avec la clé de l'association (en-tête
+# Authorization seulement). La commande reste lisible par qui connaît son
+# numéro : elle ne porte aucun nom, seulement « Cotisation <année> OpenFab ».
 
 def order_id(val):
     """Numéro de commande venu de la page ou de Citizen Pay, ou None."""
@@ -165,44 +180,106 @@ def token_ok(oid, token):
     return isinstance(token, str) and hmac.compare_digest(token.encode("utf-8"), pay_token(oid).encode("ascii"))
 
 
-def cp_get(path, query=None):
-    url = CITIZENPAY_API_URL + path + ("?" + urlencode(query) if query else "")
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": UA})
+def cp_call(method, path, body=None, bearer=None, headers=None):
+    """Appel à l'API Citizen Pay. Les erreurs ne citent jamais la clé."""
+    head = {"Accept": "application/json", "User-Agent": UA,
+            "Authorization": "Bearer " + (bearer or CITIZENPAY_API_KEY)}
+    if body is not None:
+        body = json.dumps(body).encode("utf-8")
+        head["Content-Type"] = "application/json"
+    head.update(headers or {})
+    req = urllib.request.Request(CITIZENPAY_API_URL + path, data=body, method=method, headers=head)
     with urllib.request.urlopen(req, timeout=8) as res:
-        return json.loads(res.read(64 * 1024))
-
-
-def cp_order(oid):
-    data = cp_get("/v2/orders/%d" % oid)
+        data = json.loads(res.read(64 * 1024))
     if not isinstance(data, dict):
         raise ValueError("réponse inattendue")
     return data
 
 
-def create_order():
-    """Crée la commande de la cotisation. Renvoie (numéro, lien de paiement)."""
-    year = dt.date.today().year
-    made = cp_get("/v2/places/%s/orders/create" % quote(CITIZENPAY_PLACE, safe=""),
-                  {"amount": FEE_CENTS, "description": "Cotisation %d OpenFab" % year, "format": "json"})
-    oid = order_id(made.get("orderId") if isinstance(made, dict) else None)
-    if oid is None:
-        raise ValueError("pas de numéro de commande")
+def cp_order(oid):
+    return cp_call("GET", "/v2/business/orders/%d" % oid)
+
+
+def checkout_link(o):
     # Le lien de paiement est celui que Citizen Pay renvoie, pris tel quel : sa
     # forme lui appartient. On vérifie seulement que c'est une adresse web,
     # puisqu'il finit dans un QR et dans un lien de la page.
-    link = made.get("checkoutUrl")
+    link = o.get("checkout_url")
     if not isinstance(link, str) or len(link) > 500 or not re.fullmatch(r"https?://[^\s\"'<>\\]+", link):
         raise ValueError("pas de lien de paiement")
+    return link
+
+
+def create_order():
+    """Crée la commande de la cotisation. Renvoie (numéro, lien de paiement)."""
+    year = dt.date.today().year
+    # Une clé d'idempotence neuve à chaque création : une demande répétée par
+    # le réseau ne fait pas deux commandes, un nouveau code en fait bien une.
+    made = cp_call("POST", "/v2/business/orders",
+                   {"place_id": CITIZENPAY_PLACE, "amount": FEE_CENTS, "description": "Cotisation %d OpenFab" % year},
+                   headers={"Idempotency-Key": os.urandom(16).hex()})
+    oid = order_id(made.get("id"))
+    if oid is None:
+        raise ValueError("pas de numéro de commande")
+    link = checkout_link(made)
+    # Le jeton de lecture de la commande sert à suivre son état (voir
+    # order_status). Il reste ici, en mémoire, et ne va pas à la page.
+    read = made.get("client_token")
+    if isinstance(read, str) and re.fullmatch(r"cot_[A-Za-z0-9_-]{20,100}", read):
+        t = time.time()
+        with _lock:
+            for key in [k for k, v in _reads.items() if t - v[1] > 3600]:
+                del _reads[key]
+            _reads[oid] = (read, t)
     return oid, link
+
+
+def order_status(oid):
+    """État de la commande, pour le suivi toutes les 2 s.
+
+    Lu avec le jeton de lecture de la commande (GET /v2/orders/<n>/status) :
+    cette lecture a sa propre limite, par adresse IP, et laisse la limite de
+    la clé (10 demandes par seconde, pour tout le service) aux créations et
+    aux vérifications. Sans jeton connu, lecture avec la clé."""
+    with _lock:
+        read = _reads.get(oid)
+    if read:
+        return cp_call("GET", "/v2/orders/%d/status" % oid, bearer=read[0]).get("status")
+    return cp_order(oid).get("status")
 
 
 def order_paid(o):
     """La commande est payée, au bon montant, au lieu de l'association."""
-    place = o.get("place") if isinstance(o.get("place"), dict) else {}
-    ours = {str(x).lower() for x in (o.get("place_id"), place.get("id"), place.get("slug")) if x}
-    total = o.get("total")
-    return (o.get("status") == "paid" and isinstance(total, int) and not isinstance(total, bool)
-            and total == FEE_CENTS and CITIZENPAY_PLACE.lower() in ours)
+    amount = o.get("amount")
+    return (o.get("status") == "paid" and isinstance(amount, int) and not isinstance(amount, bool)
+            and amount == FEE_CENTS and str(o.get("place_id") or "").lower() == CITIZENPAY_PLACE)
+
+
+def drop_order(oid):
+    """Annule au mieux la commande d'un code remplacé.
+
+    Renvoie (commande, note) : la commande si elle est déjà payée, à garder,
+    sinon None. Un refus ou une panne n'empêche jamais le nouveau code.
+
+    Seule une commande que personne n'a ouverte est annulée. Dès qu'elle est
+    scannée, un paiement peut être en route : l'annuler le laisserait sans
+    commande, à rembourser à la main. Citizen Pay la laisse alors s'éteindre
+    d'elle-même, quelques minutes plus tard."""
+    try:
+        o = cp_order(oid)
+    except Exception as ex:
+        return None, "commande %d illisible, laissée : %s" % (oid, type(ex).__name__)
+    if order_paid(o):
+        return o, "commande %d déjà payée, gardée" % oid
+    if o.get("status") != "pending":
+        return None, "commande %d laissée (%s)" % (oid, o.get("status"))
+    try:
+        cp_call("POST", "/v2/business/orders/%d/cancel" % oid)
+        return None, "commande %d annulée" % oid
+    except urllib.error.HTTPError as ex:
+        return None, "annulation de %d refusée : HTTP %d" % (oid, ex.code)
+    except Exception as ex:
+        return None, "annulation de %d impossible : %s" % (oid, type(ex).__name__)
 
 
 def mail_text(f, stamp, year):
@@ -299,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             return self.reply(200, "ok")
         match = ORDER_PATH.match(path)
-        if match and CITIZENPAY_PLACE and self.command == "GET":
+        if match and CITIZENPAY and self.command == "GET":
             return self.pay_status(int(match.group(1)), parse_qs(url.query).get("token", [""])[0])
         if path in STATIC:
             name, ctype = STATIC[path]
@@ -308,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
             if name == "index.html":
                 body = body.replace(b"__TEST_MODE__", b"1" if TEST_MODE else b"0")
                 body = body.replace(b"__NEED_CODE__", b"1" if ACCESS_CODE else b"0")
-                body = body.replace(b"__CITIZENPAY__", b"1" if CITIZENPAY_PLACE else b"0")
+                body = body.replace(b"__CITIZENPAY__", b"1" if CITIZENPAY else b"0")
             return self.reply(200, body, ctype)
         self.reply(404, "introuvable")
 
@@ -320,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
         if not token_ok(oid, token):
             return self.json(403, {"error": "token"})
         try:
-            status = cp_order(oid).get("status")
+            status = order_status(oid)
         except urllib.error.HTTPError as ex:
             return self.json(502, {"error": "pay"}, "Citizen Pay : HTTP %d" % ex.code)
         except Exception as ex:
@@ -335,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path not in ("/api/inscriptions", "/api/verifier", "/api/paiements"):
             return self.reply(404, "introuvable")
-        if path == "/api/paiements" and not CITIZENPAY_PLACE:
+        if path == "/api/paiements" and not CITIZENPAY:
             return self.reply(404, "introuvable")
         sending = path == "/api/inscriptions"
         if not rate_ok(self.ip()):
@@ -356,13 +433,27 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             return self.json(403 if err == "code" else 400, {"error": err})
         if path == "/api/paiements":
+            # Nouveau code : la page joint la commande qu'il remplace, avec son
+            # jeton. Elle est annulée au mieux, pour qu'un vieux QR ne puisse
+            # plus être payé. Si elle est déjà payée, c'est elle qu'on renvoie.
+            note = ""
+            prev = order_id(data.get("previous"))
+            if prev is not None and token_ok(prev, data.get("previous_token")):
+                kept, note = drop_order(prev)
+                if kept is not None:
+                    try:
+                        link = checkout_link(kept)
+                    except ValueError:
+                        link = ""
+                    return self.json(200, {"order": prev, "token": pay_token(prev), "url": link, "status": "paid"}, note)
+                note = ", " + note
             try:
                 oid, link = create_order()
             except urllib.error.HTTPError as ex:
-                return self.json(502, {"error": "pay"}, "création refusée par Citizen Pay : HTTP %d" % ex.code)
+                return self.json(502, {"error": "pay"}, "création refusée par Citizen Pay : HTTP %d%s" % (ex.code, note))
             except Exception as ex:
-                return self.json(502, {"error": "pay"}, "création impossible : %s" % type(ex).__name__)
-            return self.json(201, {"order": oid, "token": pay_token(oid), "url": link}, "commande %d" % oid)
+                return self.json(502, {"error": "pay"}, "création impossible : %s%s" % (type(ex).__name__, note))
+            return self.json(201, {"order": oid, "token": pay_token(oid), "url": link}, "commande %d%s" % (oid, note))
         if not sending:
             return self.json(200, {"ok": True})
         if not RESEND_API_KEY:
@@ -403,10 +494,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # La clé Citizen Pay n'est jamais écrite : on dit seulement si elle est là.
+    if CITIZENPAY:
+        cp = "%s via %s, clé présente" % (CITIZENPAY_PLACE, CITIZENPAY_API_URL)
+    elif CITIZENPAY_PLACE and not PLACE_OK:
+        cp = "NON (CITIZENPAY_PLACE doit être l'id du lieu, un uuid)"
+    elif CITIZENPAY_PLACE:
+        cp = "NON (pas de clé CITIZENPAY_API_KEY)"
+    elif CITIZENPAY_API_KEY:
+        cp = "NON (clé présente, mais pas de lieu CITIZENPAY_PLACE)"
+    else:
+        cp = "non"
     print("inscription : port %d, vers %s, test=%s, clé=%s, code d'accueil=%s, citizen pay=%s" % (
         PORT, MAIL_TO, TEST_MODE, "oui" if RESEND_API_KEY else "NON (envoi coupé)",
-        "oui" if ACCESS_CODE else "NON (fiche ouverte à tous)",
-        "%s via %s" % (CITIZENPAY_PLACE, CITIZENPAY_API_URL) if CITIZENPAY_PLACE else "non"), flush=True)
+        "oui" if ACCESS_CODE else "NON (fiche ouverte à tous)", cp), flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

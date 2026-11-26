@@ -331,8 +331,8 @@ ol.terms li::before{content:counter(t);position:absolute;left:0;top:0;width:26px
    PAYEE         : titulaire du compte, tel que la banque le connaît (les
                    banques comparent ce nom à l'IBAN).
    TEST_MODE     : rempli par le service (variable TEST_MODE).
-   CITIZENPAY    : rempli par le service (variable CITIZENPAY_PLACE). Sans
-                   lui, virement et accueil seulement.
+   CITIZENPAY    : rempli par le service (variables CITIZENPAY_PLACE et
+                   CITIZENPAY_API_KEY). Sans lui, virement et accueil seulement.
    ------------------------------------------------------------------ */
 const CONFIG = {
   CHECK_URL: "api/verifier",
@@ -691,9 +691,13 @@ function show(id){
 
 function cpFresh(){ return !!cp && !cp.expired && Date.now() - cp.at < CONFIG.PAY_EXPIRY; }
 
+// Nouveau code : la commande qu'il remplace part avec la demande, et le
+// service l'annule. Si elle était déjà payée, le service la renvoie au lieu
+// d'en créer une autre : le suivi la voit payée au premier tour.
 async function newOrder(data){
-  const r = await post(CONFIG.PAY_URL, data);
-  cp = { order: r.order, token: r.token, url: r.url, status: "waiting", at: Date.now(), expired: false };
+  const old = cp;
+  const r = await post(CONFIG.PAY_URL, old ? Object.assign({}, data, { previous: old.order, previous_token: old.token }) : data);
+  cp = { order: r.order, token: r.token, url: r.url || (old && old.url), status: "waiting", at: Date.now(), expired: false };
 }
 
 function startPoll(){
